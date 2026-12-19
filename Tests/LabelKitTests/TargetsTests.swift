@@ -186,3 +186,94 @@ struct ConsoleTargetTests {
         try await target.send(.png(Data([1, 2, 3]), dpi: device.nativeDPI), strict: true)
     }
 }
+
+/// Starts a loopback listener that answers each request with `reply`, like a printer
+/// answering an SGD `getvar`. It keeps the connection open, as a printer does.
+private func startReplyingListener(_ reply: Data, recorder: Recorder) async throws -> (NWListener, UInt16) {
+    let listener = try NWListener(using: .tcp, on: .any)
+    listener.newConnectionHandler = { conn in
+        conn.start(queue: .global())
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { data, _, _, _ in
+            if let data { recorder.append(data) }
+            conn.send(content: reply, completion: .contentProcessed { _ in })
+        }
+    }
+    let port: UInt16 = try await withCheckedThrowingContinuation { cont in
+        listener.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                listener.stateUpdateHandler = nil
+                cont.resume(returning: listener.port?.rawValue ?? 0)
+            case .failed(let error):
+                listener.stateUpdateHandler = nil
+                cont.resume(throwing: error)
+            default:
+                break
+            }
+        }
+        listener.start(queue: .global())
+    }
+    return (listener, port)
+}
+
+@Suite("NetworkTarget DPI query")
+struct NetworkTargetDPIQueryTests {
+    let device = Device.Preset.ZD620
+
+    @Test(arguments: [
+        ("\"203\"", DPI.dpi203),
+        ("\"300\"", DPI.dpi300),
+        ("\"600\"", DPI.dpi600),
+        ("\"300\"\r\n", DPI.dpi300),
+    ])
+    func parsesKnownResolutions(reply: String, expected: DPI) {
+        #expect(NetworkTarget.parseDPIReply(Data(reply.utf8)) == expected)
+    }
+
+    @Test(arguments: ["", "\"\"", "\"?\"", "\"150\"", "300dpi"])
+    func rejectsUnknownReplies(reply: String) {
+        #expect(NetworkTarget.parseDPIReply(Data(reply.utf8)) == nil)
+    }
+
+    @Test func sgdReplyIsCompleteOnlyWithBothQuotes() {
+        #expect(!NetworkTarget.isCompleteSGDReply(Data()))
+        #expect(!NetworkTarget.isCompleteSGDReply(Data("\"30".utf8)))
+        #expect(NetworkTarget.isCompleteSGDReply(Data("\"300\"".utf8)))
+    }
+
+    @Test func queryDPISendsGetvarAndReadsReply() async throws {
+        let recorder = Recorder()
+        let (listener, port) = try await startReplyingListener(Data("\"300\"".utf8), recorder: recorder)
+        defer { listener.cancel() }
+
+        let target = NetworkTarget(device: device, host: "127.0.0.1", port: port)
+        let dpi = try await target.queryDPI(timeout: 5)
+
+        #expect(dpi == .dpi300)
+        #expect(recorder.received == NetworkTarget.dpiQuery)
+    }
+
+    @Test func queryDPIThrowsOnUnknownResolution() async throws {
+        let recorder = Recorder()
+        let (listener, port) = try await startReplyingListener(Data("\"?\"".utf8), recorder: recorder)
+        defer { listener.cancel() }
+
+        let target = NetworkTarget(device: device, host: "127.0.0.1", port: port)
+        await #expect(throws: (any Error).self) {
+            try await target.queryDPI(timeout: 5)
+        }
+    }
+
+    @Test func queryDPITimesOutWhenPrinterDoesNotReply() async throws {
+        let recorder = Recorder()
+        let (listener, port) = try await startRecordingListener(recorder)
+        defer { listener.cancel() }
+
+        let target = NetworkTarget(device: device, host: "127.0.0.1", port: port)
+        let start = Date()
+        await #expect(throws: (any Error).self) {
+            try await target.queryDPI(timeout: 1)
+        }
+        #expect(Date().timeIntervalSince(start) < 5)
+    }
+}
