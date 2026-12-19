@@ -59,6 +59,8 @@ public struct NetworkTarget: Target {
         case timeout
         case connectionFailed(String)
         case sendFailed(String)
+        case receiveFailed(String)
+        case unexpectedReply(String)
 
         var errorDescription: String? {
             switch self {
@@ -67,6 +69,8 @@ public struct NetworkTarget: Target {
             case .timeout: return "Connection to the printer timed out."
             case .connectionFailed(let why): return "Could not connect to the printer: \(why)."
             case .sendFailed(let why): return "Could not send data to the printer: \(why)."
+            case .receiveFailed(let why): return "Could not read the printer's reply: \(why)."
+            case .unexpectedReply(let reply): return "The printer sent an unexpected reply: \(reply)."
             }
         }
     }
@@ -211,6 +215,129 @@ public struct NetworkTarget: Target {
         self.device = device
         self.host = host
         self.port = port
+    }
+}
+
+// MARK: - Printer queries
+
+extension NetworkTarget {
+    /// The SGD command that asks a Link-OS printer for its print-head resolution.
+    /// The printer replies with the value in quotes, for example `"300"`. Nothing prints.
+    static let dpiQuery = Data("! U1 getvar \"head.resolution.in_dpi\"\r\n".utf8)
+
+    /// Asks the printer for the resolution of its print head.
+    ///
+    /// Use this to build a ``Device`` that matches the printer, instead of a preset
+    /// that may have the wrong resolution:
+    ///
+    /// ```swift
+    /// let probe = NetworkTarget(device: .Preset.ZD620, host: PrinterDefaults.host, port: PrinterDefaults.port)
+    /// var device = Device.Preset.ZD620
+    /// device.nativeDPI = try await probe.queryDPI()
+    /// ```
+    ///
+    /// - Throws: A network error if the printer cannot be reached or does not reply
+    ///   within `timeout`, or an error if the reply is not a resolution ``DPI`` knows.
+    public func queryDPI(timeout seconds: Double = 3) async throws -> DPI {
+        let reply = try await query(Self.dpiQuery, timeout: seconds) { Self.isCompleteSGDReply($0) }
+        guard let dpi = Self.parseDPIReply(reply) else {
+            throw NetworkSendError.unexpectedReply(String(decoding: reply, as: UTF8.self))
+        }
+        return dpi
+    }
+
+    /// Parses an SGD reply such as `"300"` into a ``DPI``.
+    /// Returns nil when the reply is not a quoted 203, 300 or 600.
+    static func parseDPIReply(_ reply: Data) -> DPI? {
+        let text = String(decoding: reply, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+        guard let value = Int(text) else { return nil }
+        return DPI(rawValue: value)
+    }
+
+    /// An SGD `getvar` reply is complete when it has both its opening and closing quote.
+    static func isCompleteSGDReply(_ reply: Data) -> Bool {
+        reply.filter { $0 == UInt8(ascii: "\"") }.count >= 2
+    }
+
+    /// Sends `request` and collects the reply until `isComplete` accepts it, the printer
+    /// closes the connection, or `timeout` passes. Printers do not close the connection
+    /// after a reply, so a reply that never satisfies `isComplete` ends in a timeout.
+    func query(_ request: Data, timeout seconds: Double, isComplete: @escaping @Sendable (Data) -> Bool) async throws -> Data {
+        let host = self.host
+        let port = self.port
+        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let reply = try Self.exchange(request, host: host, port: port, timeout: seconds, isComplete: isComplete)
+                    cont.resume(returning: reply)
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private static func exchange(_ request: Data, host: String, port: UInt16, timeout seconds: Double,
+                                 isComplete: (Data) -> Bool) throws -> Data {
+        guard port > 0 else { throw NetworkSendError.invalidPort }
+
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+        hints.ai_protocol = IPPROTO_TCP
+
+        var list: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, String(port), &hints, &list) == 0, list != nil else {
+            throw NetworkSendError.unresolvedHost(host)
+        }
+        defer { freeaddrinfo(list) }
+
+        var lastError: any Error = NetworkSendError.unresolvedHost(host)
+        var candidate = list
+        while let info = candidate {
+            candidate = info.pointee.ai_next
+            do {
+                let fd = try connectSocket(info, timeout: seconds)
+                defer { close(fd) }
+                try writeAll(request, to: fd, timeout: seconds)
+                return try readReply(from: fd, timeout: seconds, isComplete: isComplete)
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError
+    }
+
+    private static func readReply(from fd: Int32, timeout seconds: Double, isComplete: (Data) -> Bool) throws -> Data {
+        let deadline = Date().addingTimeInterval(seconds)
+        var reply = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while !isComplete(reply) {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { throw NetworkSendError.timeout }
+
+            var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&descriptor, 1, Int32(remaining * 1000))
+            if ready == 0 { throw NetworkSendError.timeout }
+            if ready < 0 {
+                if errno == EINTR { continue }
+                throw NetworkSendError.receiveFailed(lastErrnoText())
+            }
+
+            let count = recv(fd, &buffer, buffer.count, 0)
+            if count > 0 {
+                reply.append(contentsOf: buffer[0..<count])
+            } else if count == 0 {
+                break  // The printer closed the connection; return what we have.
+            } else if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR {
+                continue
+            } else {
+                throw NetworkSendError.receiveFailed(lastErrnoText())
+            }
+        }
+        return reply
     }
 }
 

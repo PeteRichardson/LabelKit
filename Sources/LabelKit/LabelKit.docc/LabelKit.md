@@ -15,7 +15,7 @@ Core pieces include:
 - ``Device``: Describes the target printer’s DPI and printable limits (in dots).  Some Presets are available.
     - ``ZD620``: A 300 DPI Zebra ZD620 direct thermal label printer
 - ``Target``: Describes a destination and/or method for delivering ZPL or images.
-    - ``NetworkTarget``: can receive ZPL at an IP address for printing
+    - ``NetworkTarget``: can receive ZPL at an IP address for printing. ``NetworkTarget/queryDPI(timeout:)`` asks the printer for its print-head resolution, so a ``Device`` can match the real printer.
     - ``StdoutTarget``: can display ZPL on the terminal
     - ``ITerm2Target``: can display ZPL or a rendered ZPL PNG in ITerm2
     - ``FileTarget``: can save ZPL or a rendered ZPL PNG in a file
